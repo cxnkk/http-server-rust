@@ -22,6 +22,27 @@ fn http_parser(stream: &TcpStream) -> String {
                 content_length, content
             )
         }
+        "/user-agent" => {
+            let mut user_agent = String::new();
+
+            loop {
+                let mut line = String::new();
+                buf_reader.read_line(&mut line).unwrap();
+
+                if let Some(value) = line.strip_prefix("User-Agent: ") {
+                    user_agent.push_str(value.trim());
+                }
+
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                user_agent.len(),
+                user_agent
+            )
+        }
         _ => "HTTP/1.1 404 Not Found\r\n\r\n".to_string(),
     }
 }
