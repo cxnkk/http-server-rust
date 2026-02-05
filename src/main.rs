@@ -3,6 +3,7 @@ use std::net::TcpListener;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpStream,
+    thread,
 };
 
 fn http_parser(stream: &TcpStream) -> String {
@@ -47,16 +48,20 @@ fn http_parser(stream: &TcpStream) -> String {
     }
 }
 
+//  TODO: Tommorrow morning, adding threads for simultaneously...
+
 fn main() {
     let listener = TcpListener::bind("127.0.0.1:4221").unwrap();
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let response = http_parser(&stream);
+                thread::spawn(move || {
+                    let response = http_parser(&stream);
 
-                let mut stream = stream;
-                stream.write(response.as_bytes()).unwrap();
+                    let mut stream = stream;
+                    stream.write(response.as_bytes()).unwrap();
+                });
             }
             Err(e) => {
                 println!("error: {}", e);
