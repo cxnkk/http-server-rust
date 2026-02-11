@@ -41,14 +41,37 @@ fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
     match request_target {
         "/" => "HTTP/1.1 200 OK\r\n\r\n".to_string().into_bytes(),
         _ if request_target.starts_with("/echo/") => {
-            let content = request_target.strip_prefix("/echo/").unwrap();
+            let mut compression_scheme = String::new();
 
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-                content.len(),
-                content
-            )
-            .into_bytes()
+            loop {
+                let mut line = String::new();
+                buf_reader.read_line(&mut line).unwrap();
+
+                if let Some(value) = line.strip_prefix("Accept-Encoding: ") {
+                    compression_scheme.push_str(value.trim());
+                }
+
+                if line == "\r\n" {
+                    break;
+                }
+            }
+
+            if compression_scheme.contains("gzip") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: {}\r\n\r\n",
+                    compression_scheme,
+                )
+                .into_bytes()
+            } else {
+                let content = request_target.strip_prefix("/echo/").unwrap();
+
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                    content.len(),
+                    content
+                )
+                .into_bytes()
+            }
         }
         "/user-agent" => {
             let mut user_agent = String::new();
