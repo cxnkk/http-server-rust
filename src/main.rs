@@ -1,18 +1,41 @@
 #[allow(unused_imports)]
 use std::net::TcpListener;
 use std::{
-    fs,
-    io::{BufRead, BufReader, Write},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
-    path::Path,
     thread,
 };
+
+enum HttpMethod {
+    Get,
+    Post,
+    NotFound,
+}
+
+impl HttpMethod {
+    fn parse(method: &str) -> Self {
+        match method {
+            "GET" => HttpMethod::Get,
+            "POST" => HttpMethod::Post,
+            _ => HttpMethod::NotFound,
+        }
+    }
+}
+
+fn absolute_path(directory: String, request_target: &str) -> String {
+    let filename = request_target.strip_prefix("/files").unwrap();
+
+    let absolute_path = directory + filename;
+    absolute_path
+}
 
 fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
     let mut buf_reader = BufReader::new(stream);
     let mut request_line = String::new();
     buf_reader.read_line(&mut request_line).unwrap();
 
+    let http_method = request_line.split_whitespace().nth(0).unwrap();
     let request_target = request_line.split_whitespace().nth(1).unwrap_or("/");
 
     match request_target {
@@ -49,20 +72,50 @@ fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
             )
             .into_bytes()
         }
-        _ if request_target.starts_with("/files/") => {
-            let filename = request_target.strip_prefix("/files/").unwrap();
+        _ if request_target.starts_with("/files/") => match HttpMethod::parse(http_method) {
+            HttpMethod::Get => {
+                let absolute_path = absolute_path(directory, request_target);
 
-            if let Ok(file) = fs::read(Path::new(&directory).join(filename)) {
-                let mut response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                    file.len(),
-                ).into_bytes();
-                response.extend(file);
-                response
-            } else {
-                "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()
+                if let Ok(file_content) = fs::read(absolute_path) {
+                    let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            file_content.len(),
+                        ).into_bytes();
+                    response.extend(file_content);
+                    response
+                } else {
+                    "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()
+                }
             }
-        }
+            HttpMethod::Post => {
+                let absolute_path = absolute_path(directory, request_target);
+                let mut file = File::create_new(absolute_path).unwrap();
+                let mut content = Vec::<u8>::new();
+                let mut body_size = 0;
+
+                loop {
+                    let mut line = String::new();
+                    buf_reader.read_line(&mut line).unwrap();
+
+                    if let Some(content_length) = line.strip_prefix("Content-Length: ") {
+                        body_size = content_length.trim().parse::<usize>().unwrap();
+                    }
+
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+
+                let mut buffer: Vec<u8> = vec![0; body_size];
+                buf_reader.read_exact(&mut buffer).unwrap();
+                content.extend(buffer);
+
+                let _ = file.write_all(&content);
+
+                "HTTP/1.1 201 Created\r\n\r\n".to_string().into_bytes()
+            }
+            HttpMethod::NotFound => "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes(),
+        },
         _ => "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes(),
     }
 }
