@@ -1,3 +1,5 @@
+use flate2::Compression;
+use flate2::write::GzEncoder;
 #[allow(unused_imports)]
 use std::net::TcpListener;
 use std::{
@@ -32,15 +34,15 @@ fn absolute_path(directory: String, request_target: &str) -> String {
 
 fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
     let mut buf_reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    buf_reader.read_line(&mut request_line).unwrap();
+    let mut req_line = String::new();
+    buf_reader.read_line(&mut req_line).unwrap();
 
-    let http_method = request_line.split_whitespace().nth(0).unwrap();
-    let request_target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let http_method = req_line.split_whitespace().nth(0).unwrap();
+    let req_target = req_line.split_whitespace().nth(1).unwrap_or("/");
 
-    match request_target {
+    match req_target {
         "/" => "HTTP/1.1 200 OK\r\n\r\n".to_string().into_bytes(),
-        _ if request_target.starts_with("/echo/") => {
+        _ if req_target.starts_with("/echo/") => {
             let mut compression_scheme = String::new();
 
             loop {
@@ -65,14 +67,26 @@ fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
                 }
             }
 
+            // TODO: My task is to compress the request body and get the length of it inside this loop.
             if result.contains("gzip") {
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: {}\r\n\r\n",
+                let req_body = req_target.strip_prefix("/echo/").unwrap();
+
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                let _ = encoder.write_all(req_body.as_bytes());
+                let compressed_bytes = encoder.finish().unwrap();
+
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: {}\r\nContent-Length: {}\r\n\r\n",
                     result,
-                )
-                .into_bytes()
+                    compressed_bytes.len(),
+                );
+
+                let mut response: Vec<u8> = Vec::new();
+                response.extend_from_slice(headers.as_bytes());
+                response.extend_from_slice(&compressed_bytes);
+                response
             } else {
-                let content = request_target.strip_prefix("/echo/").unwrap();
+                let content = req_target.strip_prefix("/echo/").unwrap();
 
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
@@ -104,9 +118,9 @@ fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
             )
             .into_bytes()
         }
-        _ if request_target.starts_with("/files/") => match HttpMethod::parse(http_method) {
+        _ if req_target.starts_with("/files/") => match HttpMethod::parse(http_method) {
             HttpMethod::Get => {
-                let absolute_path = absolute_path(directory, request_target);
+                let absolute_path = absolute_path(directory, req_target);
 
                 if let Ok(file_content) = fs::read(absolute_path) {
                     let mut response = format!(
@@ -120,7 +134,7 @@ fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
                 }
             }
             HttpMethod::Post => {
-                let absolute_path = absolute_path(directory, request_target);
+                let absolute_path = absolute_path(directory, req_target);
                 let mut file = File::create_new(absolute_path).unwrap();
                 let mut content = Vec::<u8>::new();
                 let mut body_size = 0;
