@@ -56,10 +56,19 @@ fn http_parser(directory: String, stream: &TcpStream) -> Vec<u8> {
                 }
             }
 
-            if compression_scheme.contains("gzip") {
+            let multiple_comp_schemes: &Vec<&str> = &compression_scheme.split(",").collect();
+            let mut result = String::new();
+
+            for comp_scheme in multiple_comp_schemes {
+                if comp_scheme.trim().contains("gzip") {
+                    result = comp_scheme.to_string();
+                }
+            }
+
+            if result.contains("gzip") {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: {}\r\n\r\n",
-                    compression_scheme,
+                    result,
                 )
                 .into_bytes()
             } else {
