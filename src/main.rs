@@ -12,24 +12,14 @@ use std::{
 enum Method {
     Get,
     Post,
-    NotFound,
-}
-
-impl Method {
-    fn parse(method: &str) -> Self {
-        match method {
-            "GET" => Method::Get,
-            "POST" => Method::Post,
-            _ => Method::NotFound,
-        }
-    }
+    Unknown,
 }
 
 enum Header {
     UserAgent,
     AcceptEncoding,
     ContentLength,
-    NotFound,
+    Unknown,
 }
 
 impl Header {
@@ -38,22 +28,24 @@ impl Header {
             "Accept-Encoding" => Header::AcceptEncoding,
             "User-Agent" => Header::UserAgent,
             "Content-Length" => Header::ContentLength,
-            _ => Header::NotFound,
+            _ => Header::Unknown,
         }
     }
 }
 
-fn absolute_path(directory: String, request_target: &str) -> String {
-    directory + request_target.strip_prefix("/files").unwrap()
+fn resolve_path(directory: &str, filename: &str) -> std::path::PathBuf {
+    let mut path = std::path::PathBuf::from(directory);
+    path.push(filename.trim_start_matches("/"));
+    path
 }
 
-fn handle_connection(directory: String, stream: &TcpStream) -> Vec<u8> {
+fn handle_connection(directory: String, stream: &TcpStream) -> std::io::Result<Vec<u8>> {
     let mut buf_reader = BufReader::new(stream);
     let mut http_request = Vec::new();
 
     loop {
         let mut line = String::new();
-        let bytes_read = buf_reader.read_line(&mut line).unwrap();
+        let bytes_read = buf_reader.read_line(&mut line)?;
 
         if bytes_read == 0 || line == "\r\n" {
             break;
@@ -62,12 +54,20 @@ fn handle_connection(directory: String, stream: &TcpStream) -> Vec<u8> {
     }
 
     if http_request.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let req_line = &http_request[0];
-    let http_method = req_line.split_whitespace().nth(0).unwrap();
-    let req_target = req_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = req_line.split_whitespace();
+
+    let method_str = parts.next().unwrap_or("");
+    let req_target = parts.next().unwrap_or("/");
+
+    let method = match method_str {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        _ => Method::Unknown,
+    };
 
     let mut compression_scheme = String::new();
     let mut user_agent = String::new();
@@ -75,7 +75,7 @@ fn handle_connection(directory: String, stream: &TcpStream) -> Vec<u8> {
 
     for line in &http_request {
         if let Some((key, value)) = line.split_once(":") {
-            match Header::parse(key) {
+            match Header::parse(key.trim()) {
                 Header::AcceptEncoding => compression_scheme.push_str(value.trim()),
                 Header::UserAgent => user_agent.push_str(value.trim()),
                 Header::ContentLength => {
@@ -83,89 +83,97 @@ fn handle_connection(directory: String, stream: &TcpStream) -> Vec<u8> {
                         body_size = size;
                     }
                 }
-                Header::NotFound => continue,
+                Header::Unknown => continue,
             }
         }
     }
 
     match req_target {
-        "/" => "HTTP/1.1 200 OK\r\n\r\n".to_string().into_bytes(),
+        "/" => Ok("HTTP/1.1 200 OK\r\n\r\n".to_string().into_bytes()),
         _ if req_target.starts_with("/echo/") => {
-            let multiple_comp_schemes: &Vec<&str> = &compression_scheme.split(",").collect();
-            let mut result = String::new();
+            let accepts_gzip = compression_scheme.split(",").any(|s| s.trim() == "gzip");
+            let content = req_target.strip_prefix("/echo/").unwrap_or("");
 
-            for comp_scheme in multiple_comp_schemes {
-                if comp_scheme.trim().contains("gzip") {
-                    result = comp_scheme.to_string();
-                }
-            }
-
-            if result.contains("gzip") {
-                let req_body = req_target.strip_prefix("/echo/").unwrap();
-
+            if accepts_gzip {
                 let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-                let _ = encoder.write_all(req_body.as_bytes());
-                let compressed_bytes = encoder.finish().unwrap();
 
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: {}\r\nContent-Length: {}\r\n\r\n",
-                    result,
-                    compressed_bytes.len(),
-                );
-
-                let mut response: Vec<u8> = Vec::new();
-                response.extend_from_slice(headers.as_bytes());
-                response.extend_from_slice(&compressed_bytes);
-                response
-            } else {
-                let content = req_target.strip_prefix("/echo/").unwrap();
-
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-                    content.len(),
-                    content
-                )
-                .into_bytes()
+                if encoder.write_all(content.as_bytes()).is_ok() {
+                    if let Ok(compressed_bytes) = encoder.finish() {
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                            compressed_bytes.len(),
+                        );
+                        let mut response = headers.into_bytes();
+                        response.extend_from_slice(&compressed_bytes);
+                        return Ok(response);
+                    }
+                }
+                return Ok("HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                    .to_string()
+                    .into_bytes());
             }
+            Ok(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                content.len(),
+                content
+            )
+            .into_bytes())
         }
-        "/user-agent" => format!(
+        "/user-agent" => Ok(format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
             user_agent.len(),
             user_agent
         )
-        .into_bytes(),
-        _ if req_target.starts_with("/files/") => match Method::parse(http_method) {
-            Method::Get => {
-                let absolute_path = absolute_path(directory, req_target);
+        .into_bytes()),
+        _ if req_target.starts_with("/files/") => {
+            let filename = req_target.strip_prefix("/files/").unwrap_or("");
+            let file_path = resolve_path(&directory, filename);
 
-                if let Ok(file_content) = fs::read(absolute_path) {
-                    let mut response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                            file_content.len(),
-                        ).into_bytes();
-                    response.extend(file_content);
-                    response
-                } else {
-                    "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()
-                }
-            }
-            Method::Post => {
-                let absolute_path = absolute_path(directory, req_target);
-                let mut file = File::create(absolute_path).unwrap();
-                let mut buffer: Vec<u8> = vec![0; body_size];
+            match method {
+                Method::Get => match fs::read(file_path) {
+                    Ok(file_content) => {
+                        let mut response = format!(
+                                   "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                   file_content.len(),
+                               ).into_bytes();
+                        response.extend(file_content);
+                        Ok(response)
+                    }
+                    Err(_) => Ok("HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()),
+                },
+                Method::Post => match File::create(file_path) {
+                    Ok(mut file) => {
+                        let mut buffer = vec![0; body_size];
 
-                if buf_reader.read_exact(&mut buffer).is_ok() {
-                    let _ = file.write_all(&buffer);
-                    "HTTP/1.1 201 Created\r\n\r\n".to_string().into_bytes()
-                } else {
-                    "HTTP/1.1 500 Internal Server Error\r\n\r\n"
-                        .to_string()
-                        .into_bytes()
-                }
+                        if buf_reader.read_exact(&mut buffer).is_ok() {
+                            match file.write_all(&buffer) {
+                                Ok(_) => {
+                                    Ok("HTTP/1.1 201 Created\r\n\r\n".to_string().into_bytes())
+                                }
+                                Err(e) => {
+                                    eprintln!("Failed to write to file: {e}");
+                                    Ok("HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                                        .to_string()
+                                        .into_bytes())
+                                }
+                            }
+                        } else {
+                            Ok("HTTP/1.1 400 Bad Request\r\n\r\n".to_string().into_bytes())
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to create File: {e}");
+                        Ok("HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                            .to_string()
+                            .into_bytes())
+                    }
+                },
+                Method::Unknown => Ok("HTTP/1.1 405 Method not allowed\r\n\r\n"
+                    .to_string()
+                    .into_bytes()),
             }
-            Method::NotFound => "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes(),
-        },
-        _ => "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes(),
+        }
+        _ => Ok("HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()),
     }
 }
 
@@ -175,8 +183,9 @@ fn main() {
 
     while let Some(arg) = args.next() {
         if arg == "--directory" {
-            let dir = args.next().unwrap();
-            file = dir;
+            if let Some(dir) = args.next() {
+                file = dir
+            }
         }
     }
 
@@ -184,13 +193,17 @@ fn main() {
 
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
+            Ok(mut stream) => {
                 let cloned_file = file.clone();
-                thread::spawn(move || {
-                    let response = handle_connection(cloned_file, &stream);
-
-                    let mut stream = stream;
-                    stream.write_all(&response).unwrap();
+                thread::spawn(move || match handle_connection(cloned_file, &stream) {
+                    Ok(response) => {
+                        if let Err(e) = stream.write_all(&response) {
+                            eprintln!("Failed to send response: {e}",);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error processing request: {e}");
+                    }
                 });
             }
             Err(e) => {
