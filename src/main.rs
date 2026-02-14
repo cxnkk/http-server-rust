@@ -44,10 +44,7 @@ impl Header {
 }
 
 fn absolute_path(directory: String, request_target: &str) -> String {
-    let filename = request_target.strip_prefix("/files").unwrap();
-
-    let absolute_path = directory + filename;
-    absolute_path
+    directory + request_target.strip_prefix("/files").unwrap()
 }
 
 fn handle_connection(directory: String, stream: &TcpStream) -> Vec<u8> {
@@ -193,7 +190,7 @@ fn main() {
                     let response = handle_connection(cloned_file, &stream);
 
                     let mut stream = stream;
-                    stream.write(&response).unwrap();
+                    stream.write_all(&response).unwrap();
                 });
             }
             Err(e) => {
