@@ -39,15 +39,20 @@ fn resolve_path(directory: &str, filename: &str) -> std::path::PathBuf {
     path
 }
 
-fn handle_connection(directory: String, stream: &TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut buf_reader = BufReader::new(stream);
+fn handle_connection(
+    directory: String,
+    buf_reader: &mut BufReader<TcpStream>,
+) -> std::io::Result<Vec<u8>> {
     let mut http_request = Vec::new();
 
     loop {
         let mut line = String::new();
         let bytes_read = buf_reader.read_line(&mut line)?;
 
-        if bytes_read == 0 || line == "\r\n" {
+        if bytes_read == 0 {
+            return Ok(Vec::new());
+        }
+        if line == "\r\n" {
             break;
         }
         http_request.push(line);
@@ -195,14 +200,28 @@ fn main() {
         match stream {
             Ok(mut stream) => {
                 let cloned_file = file.clone();
-                thread::spawn(move || match handle_connection(cloned_file, &stream) {
-                    Ok(response) => {
-                        if let Err(e) = stream.write_all(&response) {
-                            eprintln!("Failed to send response: {e}",);
+                thread::spawn(move || {
+                    let read_stream = stream.try_clone().expect("Failed to clone stream");
+                    let mut buf_reader = BufReader::new(read_stream);
+
+                    loop {
+                        match handle_connection(cloned_file.clone(), &mut buf_reader) {
+                            Ok(response) => {
+                                if response.is_empty() {
+                                    break;
+                                }
+
+                                if let Err(e) = stream.write_all(&response) {
+                                    eprintln!("Failed to send response: {e}",);
+                                    break;
+                                }
+                                let _ = stream.flush();
+                            }
+                            Err(e) => {
+                                eprintln!("Error processing request: {e}");
+                                break;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("Error processing request: {e}");
                     }
                 });
             }
