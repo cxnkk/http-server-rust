@@ -19,6 +19,7 @@ enum Header {
     UserAgent,
     AcceptEncoding,
     ContentLength,
+    Connection,
     Unknown,
 }
 
@@ -28,6 +29,7 @@ impl Header {
             "Accept-Encoding" => Header::AcceptEncoding,
             "User-Agent" => Header::UserAgent,
             "Content-Length" => Header::ContentLength,
+            "Connection" => Header::Connection,
             _ => Header::Unknown,
         }
     }
@@ -42,7 +44,7 @@ fn resolve_path(directory: &str, filename: &str) -> std::path::PathBuf {
 fn handle_connection(
     directory: String,
     buf_reader: &mut BufReader<TcpStream>,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut http_request = Vec::new();
 
     loop {
@@ -50,7 +52,7 @@ fn handle_connection(
         let bytes_read = buf_reader.read_line(&mut line)?;
 
         if bytes_read == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         if line == "\r\n" {
             break;
@@ -59,7 +61,7 @@ fn handle_connection(
     }
 
     if http_request.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
 
     let req_line = &http_request[0];
@@ -76,6 +78,7 @@ fn handle_connection(
 
     let mut compression_scheme = String::new();
     let mut user_agent = String::new();
+    let mut should_close = false;
     let mut body_size = 0;
 
     for line in &http_request {
@@ -88,13 +91,23 @@ fn handle_connection(
                         body_size = size;
                     }
                 }
+                Header::Connection => should_close = true,
                 Header::Unknown => continue,
             }
         }
     }
 
+    let connection_header = if should_close {
+        "Connection: close\r\n"
+    } else {
+        ""
+    };
+
     match req_target {
-        "/" => Ok("HTTP/1.1 200 OK\r\n\r\n".to_string().into_bytes()),
+        "/" => Ok((
+            format!("HTTP/1.1 200 OK\r\n{}\r\n", connection_header).into_bytes(),
+            should_close,
+        )),
         _ if req_target.starts_with("/echo/") => {
             let accepts_gzip = compression_scheme.split(",").any(|s| s.trim() == "gzip");
             let content = req_target.strip_prefix("/echo/").unwrap_or("");
@@ -105,31 +118,43 @@ fn handle_connection(
                 if encoder.write_all(content.as_bytes()).is_ok() {
                     if let Ok(compressed_bytes) = encoder.finish() {
                         let headers = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\n{}Content-Length: {}\r\n\r\n",
+                            connection_header,
                             compressed_bytes.len(),
                         );
                         let mut response = headers.into_bytes();
                         response.extend_from_slice(&compressed_bytes);
-                        return Ok(response);
+                        return Ok((response, should_close));
                     }
                 }
-                return Ok("HTTP/1.1 500 Internal Server Error\r\n\r\n"
-                    .to_string()
-                    .into_bytes());
+                return Ok((
+                    "HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                        .to_string()
+                        .into_bytes(),
+                    should_close,
+                ));
             }
-            Ok(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-                content.len(),
-                content
-            )
-            .into_bytes())
+            Ok((
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\n\r\n{}",
+                    connection_header,
+                    content.len(),
+                    content
+                )
+                .into_bytes(),
+                should_close,
+            ))
         }
-        "/user-agent" => Ok(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
-            user_agent.len(),
-            user_agent
-        )
-        .into_bytes()),
+        "/user-agent" => Ok((
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{}Content-Length: {}\r\n\r\n{}",
+                connection_header,
+                user_agent.len(),
+                user_agent
+            )
+            .into_bytes(),
+            should_close,
+        )),
         _ if req_target.starts_with("/files/") => {
             let filename = req_target.strip_prefix("/files/").unwrap_or("");
             let file_path = resolve_path(&directory, filename);
@@ -138,13 +163,16 @@ fn handle_connection(
                 Method::Get => match fs::read(file_path) {
                     Ok(file_content) => {
                         let mut response = format!(
-                                   "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                                   file_content.len(),
+                                   "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n{}Content-Length: {}\r\n\r\n",
+                                   connection_header,file_content.len(),
                                ).into_bytes();
                         response.extend(file_content);
-                        Ok(response)
+                        Ok((response, should_close))
                     }
-                    Err(_) => Ok("HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()),
+                    Err(_) => Ok((
+                        "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes(),
+                        should_close,
+                    )),
                 },
                 Method::Post => match File::create(file_path) {
                     Ok(mut file) => {
@@ -152,33 +180,50 @@ fn handle_connection(
 
                         if buf_reader.read_exact(&mut buffer).is_ok() {
                             match file.write_all(&buffer) {
-                                Ok(_) => {
-                                    Ok("HTTP/1.1 201 Created\r\n\r\n".to_string().into_bytes())
-                                }
+                                Ok(_) => Ok((
+                                    format!("HTTP/1.1 201 Created\r\n{}\r\n", connection_header)
+                                        .into_bytes(),
+                                    should_close,
+                                )),
                                 Err(e) => {
                                     eprintln!("Failed to write to file: {e}");
-                                    Ok("HTTP/1.1 500 Internal Server Error\r\n\r\n"
-                                        .to_string()
-                                        .into_bytes())
+                                    Ok((
+                                        "HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                                            .to_string()
+                                            .into_bytes(),
+                                        should_close,
+                                    ))
                                 }
                             }
                         } else {
-                            Ok("HTTP/1.1 400 Bad Request\r\n\r\n".to_string().into_bytes())
+                            Ok((
+                                "HTTP/1.1 400 Bad Request\r\n\r\n".to_string().into_bytes(),
+                                should_close,
+                            ))
                         }
                     }
                     Err(e) => {
                         eprintln!("Failed to create File: {e}");
-                        Ok("HTTP/1.1 500 Internal Server Error\r\n\r\n"
-                            .to_string()
-                            .into_bytes())
+                        Ok((
+                            "HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                                .to_string()
+                                .into_bytes(),
+                            should_close,
+                        ))
                     }
                 },
-                Method::Unknown => Ok("HTTP/1.1 405 Method not allowed\r\n\r\n"
-                    .to_string()
-                    .into_bytes()),
+                Method::Unknown => Ok((
+                    "HTTP/1.1 405 Method not allowed\r\n\r\n"
+                        .to_string()
+                        .into_bytes(),
+                    should_close,
+                )),
             }
         }
-        _ => Ok("HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes()),
+        _ => Ok((
+            "HTTP/1.1 404 Not Found\r\n\r\n".to_string().into_bytes(),
+            should_close,
+        )),
     }
 }
 
@@ -207,15 +252,19 @@ fn main() {
                     loop {
                         match handle_connection(cloned_file.clone(), &mut buf_reader) {
                             Ok(response) => {
-                                if response.is_empty() {
+                                if response.0.is_empty() {
                                     break;
                                 }
 
-                                if let Err(e) = stream.write_all(&response) {
+                                if let Err(e) = stream.write_all(&response.0) {
                                     eprintln!("Failed to send response: {e}",);
                                     break;
                                 }
                                 let _ = stream.flush();
+
+                                if response.1 {
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 eprintln!("Error processing request: {e}");
